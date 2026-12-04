@@ -2246,6 +2246,40 @@ const DPR_CAP      = qn('dpr', LOW ? 1.4 : 1.8);
    fill-bound (five big alpha-blended veils plus a bloom chain), so pixels
    are the only knob worth turning on unknown hardware */
 const PERF = { scale: 1, acc: 0, n: 0, locked: qs('adapt', '1') === '0' };
+/* Adaptive rendering: full quality while interacting/settling, throttled
+   resolution + frame rate (~14 fps) when idle, paused when tab is hidden. */
+const ADAPT = {
+  idle: false,
+  idleScale: .65,
+  idleMs: 1800,
+  idleStep: 72,
+  lastInput: performance.now(),
+  rafId: 0,
+  timerId: 0
+};
+function cancelScheduledFrame() {
+  if (ADAPT.rafId) { cancelAnimationFrame(ADAPT.rafId); ADAPT.rafId = 0; }
+  if (ADAPT.timerId) { clearTimeout(ADAPT.timerId); ADAPT.timerId = 0; }
+}
+function wake(immediate) {
+  ADAPT.lastInput = performance.now();
+  const wasIdle = ADAPT.idle;
+  if (wasIdle) {
+    ADAPT.idle = false;
+    PERF.acc = 0; PERF.n = 0;
+    if (renderer) resize();
+  }
+  if (!document.hidden && typeof running !== 'undefined') {
+    if (!running) {
+      running = true;
+      tPrev = performance.now();
+      queue();
+    } else if (wasIdle || immediate) {
+      cancelScheduledFrame();
+      queue();
+    }
+  }
+}
 
 function initGL() {
   if (qs('nogl', '0') !== '0' || !window.THREE) throw new Error('webgl disabled');
@@ -3638,7 +3672,11 @@ function createCloth(output, plate, options) {
   function frame(now) {
     if (dead) return;
     if (!visible) { running = false; return; }
-    const delta = Math.min((now - last) / 1000, 1 / 20);
+    const delta = Math.min((now - last) / 1000, 1 / 12);
+    if (ADAPT.idle && !ptr.inside && energy < .02 && (now - last) < ADAPT.idleStep) {
+      raf = requestAnimationFrame(frame);
+      return;
+    }
     last = now;
     const width = Math.max(wrapper.clientWidth, 1), height = Math.max(wrapper.clientHeight, 1);
     if (!REDUCE) {
@@ -4431,7 +4469,8 @@ const INTRO = { t0: 0 };
 function resize() {
   const w = vpW(), h = vpH();
   document.documentElement.style.setProperty('--vw', w + 'px');
-  renderer.setPixelRatio(Math.min(devicePixelRatio || 1, DPR_CAP) * PERF.scale);
+  const effScale = PERF.scale * (ADAPT.idle ? ADAPT.idleScale : 1);
+  renderer.setPixelRatio(Math.min(devicePixelRatio || 1, DPR_CAP) * effScale);
   renderer.setSize(w, h, true);
   camera.aspect = w / h; camera.updateProjectionMatrix();
   const pw = renderer.domElement.width, ph = renderer.domElement.height;
@@ -4441,9 +4480,9 @@ function resize() {
     let lw = Math.max(2, pw >> 1), lh = Math.max(2, ph >> 1);
     POST.levels.forEach(L => { L.a.setSize(lw, lh); L.b.setSize(lw, lh); L.w = lw; L.h = lh; lw = Math.max(2, lw >> 1); lh = Math.max(2, lh >> 1); });
   }
-  /* multisampling is the first thing to go when the budget tightens */
+  /* multisampling is the first thing to go when the budget tightens or while idle */
   if (POST.scene) {
-    const want = (!LOW && PERF.scale > .78) ? 2 : 0;
+    const want = (!LOW && !ADAPT.idle && PERF.scale > .78) ? 2 : 0;
     if (POST.scene.samples !== want) { POST.scene.samples = want; POST.scene.dispose(); }
   }
   CARDS.forEach(C => { C.dirty = true; });
@@ -4528,20 +4567,13 @@ function render() {
 }
 
 function frame(now) {
-  if (!running) return;
+  ADAPT.rafId = 0; ADAPT.timerId = 0;
+  if (!running || document.hidden) { running = false; return; }
   const raw = (now - tPrev) / 1000 || 0;
-  const dt = Math.min(raw, .05);              /* animation never jumps … */
+  const dt = Math.min(raw, .085);             /* animation never jumps … */
   tPrev = now; clock += dt;
   fadeIn = INTRO.t0 ? sat((now - INTRO.t0) / 700) : 1;
 
-  if (!PERF.locked && clock > 2.2) {
-    PERF.acc += raw; PERF.n++;      /* … but the governor reads the truth */
-    if (PERF.n >= 40 || PERF.acc > .9) {
-      const avg = PERF.acc / PERF.n; PERF.acc = 0; PERF.n = 0;
-      if (avg > .0230 && PERF.scale > .55) { PERF.scale = Math.max(.55, PERF.scale * (avg > .05 ? .64 : .85)); resize(); }
-      else if (avg < .0138 && PERF.scale < 1) { PERF.scale = Math.min(1, PERF.scale + .08); resize(); }
-    }
-  }
   RIG.prog = progressFor(scrollY);
   RIG.smooth = REDUCE ? RIG.prog : damp(RIG.smooth, RIG.prog, 5.2, dt);
   RIG.mx = damp(RIG.mx, RIG.tmx, 2.6, dt);
@@ -4552,13 +4584,41 @@ function frame(now) {
     WORD.reveal = Math.min(1.2, el / 1.5);
   }
 
+  /* Enter idle mode once intro & camera damping settle and input stops */
+  const settling = (RIG.intro < .999) || (WORD.reveal < 1.199) ||
+    Math.abs(RIG.prog - RIG.smooth) > .0008 ||
+    Math.abs(RIG.tmx - RIG.mx) > .002 || Math.abs(RIG.tmy - RIG.my) > .002;
+  if (settling) ADAPT.lastInput = now;
+  if (!ADAPT.idle && !PERF.locked && !settling && (now - ADAPT.lastInput) > ADAPT.idleMs) {
+    ADAPT.idle = true;
+    PERF.acc = 0; PERF.n = 0;
+    resize();
+  }
+
+  if (!PERF.locked && !ADAPT.idle && clock > 2.2) {
+    PERF.acc += raw; PERF.n++;      /* … but the governor reads the truth */
+    if (PERF.n >= 40 || PERF.acc > .9) {
+      const avg = PERF.acc / PERF.n; PERF.acc = 0; PERF.n = 0;
+      if (avg > .0230 && PERF.scale > .55) { PERF.scale = Math.max(.55, PERF.scale * (avg > .05 ? .64 : .85)); resize(); }
+      else if (avg < .0138 && PERF.scale < 1) { PERF.scale = Math.min(1, PERF.scale + .08); resize(); }
+    }
+  }
+
   applyCamera();
   updateWorld(dt);
   render();
   queue();
 }
 const TIMER = qs('driver', 'raf') === 'timer';
-function queue() { TIMER ? setTimeout(() => frame(performance.now()), 16) : requestAnimationFrame(frame); }
+function queue() {
+  if (!running || document.hidden) return;
+  cancelScheduledFrame();
+  if (TIMER || ADAPT.idle) {
+    ADAPT.timerId = setTimeout(() => frame(performance.now()), ADAPT.idle ? ADAPT.idleStep : 16);
+  } else {
+    ADAPT.rafId = requestAnimationFrame(frame);
+  }
+}
 
 /* ======================================================== 14 · booting */
 const JOBS = [
@@ -4642,12 +4702,16 @@ function fallback(err) {
 }
 
 function start() {
-  addEventListener('resize', () => { resize(); }, { passive: true });
-  addEventListener('orientationchange', () => setTimeout(resize, 250));
+  const onInteract = () => wake(false);
+  ['scroll', 'pointermove', 'pointerdown', 'wheel', 'touchstart', 'touchmove', 'keydown', 'focus'].forEach(ev =>
+    addEventListener(ev, onInteract, { passive: true }));
+  addEventListener('resize', () => { wake(true); resize(); }, { passive: true });
+  addEventListener('orientationchange', () => setTimeout(() => { wake(true); resize(); }, 250));
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) { running = false; }
-    else if (!running) { running = true; tPrev = performance.now(); queue(); }
+    if (document.hidden) { running = false; cancelScheduledFrame(); }
+    else wake(true);
   });
+  addEventListener('pagehide', () => { running = false; cancelScheduledFrame(); });
   resize();
 
   const shot = Q.get('shot');
@@ -4667,10 +4731,11 @@ function start() {
         setTimeout(() => e.classList.add('rv-in'), REDUCE ? 0 : 120 + i * 95));
     }, REDUCE ? 0 : 340);
   }
-  running = true; tPrev = performance.now();
+  ADAPT.lastInput = performance.now();
+  running = !document.hidden; tPrev = performance.now();
   INTRO.t0 = shot !== null ? 0 : (REDUCE ? performance.now() - 4000 : performance.now());
   queue();
-  window.__kage = window.__secret = { RIG: RIG, WORLD: WORLD, WORD: WORD, CAM: CAM, POST: POST, renderer: renderer, scene: scene, camera: camera, anchors: () => anchors };
+  window.__kage = window.__secret = { RIG: RIG, WORLD: WORLD, WORD: WORD, CAM: CAM, POST: POST, PERF: PERF, ADAPT: ADAPT, renderer: renderer, scene: scene, camera: camera, anchors: () => anchors, wake: wake };
 }
 
 if (document.readyState === 'complete' || document.readyState === 'interactive') setTimeout(boot, 0);
